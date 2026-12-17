@@ -1,4 +1,5 @@
 import express from "express";
+import { watchArrivals } from "./public/screen/v2/timeline.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import https from "node:https";
 import path from "node:path";
@@ -2201,6 +2202,7 @@ function normalizeScreenAthletes(list) {
       id: String(athlete.id ?? `athlete-${index}`).slice(0, 64),
       name: athlete.name.trim().slice(0, 40),
       checked_in_at: parseIsoTimestamp(athlete.checked_in_at),
+      ...(parseIsoTimestamp(athlete.roll_at) ? { roll_at: athlete.roll_at } : {}),
       first_session: athlete.first_session === true,
       session_number:
         Number.isSafeInteger(athlete.session_number) && athlete.session_number >= 1 ? athlete.session_number : null,
@@ -2251,7 +2253,7 @@ function logScreenLobbyFailure(studio, message) {
   console.error(`[screen-lobby] studio ${studio}: ${message}`);
 }
 
-async function fetchPortalScreenLobby(studio) {
+async function fetchPortalScreenLobby(studio, after) {
   if (!UPS_PORTAL_API_BASE_URL || !STUDIO_SCREEN_API_TOKEN) {
     return { ok: false };
   }
@@ -2263,11 +2265,13 @@ async function fetchPortalScreenLobby(studio) {
         headers: {
           Accept: "application/json",
           Authorization: `Bearer ${STUDIO_SCREEN_API_TOKEN}`,
+          ...(after ? { "X-Arrival-After": after } : {}),
         },
         signal: AbortSignal.timeout(SCREEN_LOBBY_TIMEOUT_MS),
       }
     );
 
+    if (after && response.status === 204) return null;
     if (!response.ok) {
       logScreenLobbyFailure(studio, `portal answered ${response.status}`);
       return { ok: false };
@@ -2287,15 +2291,24 @@ async function fetchPortalScreenLobby(studio) {
 
 async function getScreenLobby(studio) {
   const cached = screenLobbyCache.get(studio);
-  if (cached && Date.now() - cached.at < SCREEN_LOBBY_CACHE_MS) {
-    return cached.data;
+  const now = Date.now();
+  let after;
+  if (cached && now - cached.at < SCREEN_LOBBY_CACHE_MS) {
+    if (!watchArrivals(cached.data.lobby, now) || now - cached.checked < 450) return cached.data;
+    after = cached.data.now;
   }
 
   let pending = screenLobbyInflight.get(studio);
   if (!pending) {
-    pending = fetchPortalScreenLobby(studio)
+    pending = fetchPortalScreenLobby(studio, after)
       .then((data) => {
-        screenLobbyCache.set(studio, { at: Date.now(), data });
+        // A negative probe cannot extend the lifetime of the full roster.
+        const checked = Date.now();
+        if (data === null) {
+          cached.checked = checked;
+          return cached.data;
+        }
+        screenLobbyCache.set(studio, { at: checked, checked, data });
         return data;
       })
       .finally(() => screenLobbyInflight.delete(studio));

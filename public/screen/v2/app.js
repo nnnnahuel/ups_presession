@@ -4,6 +4,9 @@ import {
   DEMO_DEFAULT_COUNT,
   DEMO_ROSTER,
   SEC,
+  arrivalFrame,
+  featuredArrival,
+  watchArrivals,
   chimeClear,
   computeView,
   createClassMemory,
@@ -60,6 +63,7 @@ const SETTINGS = {
   NAMES_UNTIL_MINUTE: 5,
   FINAL_COUNT_SECONDS: 10,
   LOBBY_FAST_MS: 5000, // de :50 a :10
+  ARRIVAL_MS: 650,
   LOBBY_SLOW_MS: 60000,
   CHIME_GAP_MS: 300, // varios escaneos juntos: uno por atleta, separados
   CHIME_MAX: 3,
@@ -223,6 +227,7 @@ const el = {
   clock: $("clock"),
   phase: $("phase"),
   num: $("num"),
+  digits: $("digits"),
   sub: $("sub"),
   fill: $("fill"),
   lobby: $("lobby"),
@@ -266,6 +271,68 @@ function retrigger(node, className, removeAfterMs = 0) {
 }
 
 let previous = null;
+let feature = null;
+let nextArrival = Infinity;
+
+function clearFeature() {
+  if (!feature) return;
+  clearTimeout(feature.timer);
+  for (const animation of feature.animations) animation.cancel();
+  feature.slot.classList.remove("receiving");
+  body.classList.remove("featuring");
+  $("arrival").hidden = true;
+  feature = null;
+  dirty = true;
+}
+
+function celebrate(athlete, view) {
+  const slot = slots.get(athlete.id);
+  if (!slot || feature || document.hidden || reducedMotion.matches) return;
+  const number = $("arrivalNumber");
+  setText($("arrivalName"), athlete.name);
+  setText($("arrivalLabel"), athlete.first ? "Primera sesión" : "Sesiones");
+  setText(el.clock, view.num);
+  body.classList.add("featuring");
+  $("arrival").hidden = false;
+  slot.classList.add("receiving");
+  number.textContent = String(athlete.number - 1);
+  setNumber(number, String(athlete.number), true);
+  const animations = [];
+  if (number.animate) animations.push($("arrival").animate([{ opacity: 0 }, { opacity: 1 }], 180));
+  const timer = setTimeout(() => {
+    if (!number.animate || !slot.isConnected) return clearFeature();
+    const from = number.getBoundingClientRect();
+    const to = slot.querySelector(".sn").getBoundingClientRect();
+    const x = to.left + to.width / 2 - from.left - from.width / 2;
+    const y = to.top + to.height / 2 - from.top - from.height / 2;
+    const move = number.animate([
+      { transform: "none", color: "var(--fg)" },
+      { transform: `translate(${x}px,${y}px) scale(${to.height / from.height})`, color: "var(--accent)" },
+    ], { duration: 720, easing: "cubic-bezier(.42,0,.15,1)", fill: "forwards" });
+    animations.push(move);
+    for (const label of [$("arrivalName"), $("arrivalLabel")]) {
+      animations.push(label.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 170, fill: "forwards" }));
+    }
+    move.onfinish = clearFeature;
+  }, 3100 / RATE);
+  feature = { slot, timer, animations };
+}
+
+// The roster stays in the layout for the whole count. Its height can differ
+// between studios, so measure the actual distance from the number to centre.
+function centerCountdown(start) {
+  const stage = $("stage").getBoundingClientRect();
+  const box = el.num.getBoundingClientRect();
+  const shift = stage.top + stage.height / 2 - box.top - box.height / 2;
+  const size = parseFloat(getComputedStyle(el.num).fontSize);
+  if (stage.width && size) {
+    el.num.style.setProperty("--shift", `${shift / stage.width * 100}cqw`);
+    el.num.style.setProperty("--grow", String(stage.width * .31 / size));
+  }
+  const elapsed = Math.max(0, SETTINGS.FINAL_COUNT_SECONDS * SEC - (start - nowMs()));
+  body.style.setProperty("--elapsed", `${elapsed}ms`);
+  body.classList.add("final");
+}
 
 function render(view) {
   const before = previous || {};
@@ -275,7 +342,7 @@ function render(view) {
 
   body.classList.toggle("inv", view.inverted);
   body.classList.toggle("last", view.last);
-  body.classList.toggle("final", view.final);
+  if (!view.final) body.classList.remove("final");
   body.classList.toggle("no-bar", view.fill === null);
   for (const mode of ["idle", "class", "done", "lobby"]) body.classList.toggle(`mode-${mode}`, view.mode === mode);
 
@@ -283,16 +350,23 @@ function render(view) {
   // Without a title or subtitle the countdown sits alone in the middle.
   body.classList.toggle("no-phase", !texts.phase);
   body.classList.toggle("no-sub", !texts.sub);
-  setText(el.clock, view.clock);
+  if (view.mode !== "lobby" || view.final) clearFeature();
+  setText(el.clock, feature ? view.num : view.clock);
   setText(el.phase, texts.phase);
   setText(el.sub, texts.sub);
   if (view.num !== before.num) {
-    el.num.textContent = view.num;
-    if (view.final) retrigger(el.num, "tick");
-    else el.num.classList.remove("tick");
+    el.digits.textContent = view.num;
+    if (view.final && Number(view.num) <= 3) retrigger(el.digits, "tick");
+    else el.digits.classList.remove("tick");
   }
   if (view.fill !== null) el.fill.style.width = `${(view.fill * 100).toFixed(3)}%`;
-  renderNames(namesForWall(view));
+  const names = namesForWall(view);
+  const star = view.mode === "lobby" && !view.final
+    ? featuredArrival(names, newScans(lastNames, names), nowMs()) : null;
+  renderNames(names);
+  if (view.final && !before.final) centerCountdown(view.nextClassStart);
+  if (feature && !feature.slot.isConnected) clearFeature();
+  if (star) celebrate(star, view);
 
   if (cut) {
     void body.offsetWidth;
@@ -333,7 +407,7 @@ function fillSlot(li, athlete, rollNumber) {
 }
 
 // The number of a card, rolled up digit by digit when the scan adds one (see .digit in style.css).
-const NUMBER_ROLL_MS = 600;
+const NUMBER_ROLL_MS = 580;
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 function setNumber(sn, value, roll) {
@@ -348,7 +422,11 @@ function setNumber(sn, value, roll) {
     return;
   }
   const width = Math.max(from.length, value.length);
-  sn.replaceChildren(...Array.from({ length: width }, (_, index) => digitCell(from[index] || "", value[index] || "")));
+  const left = from.padStart(width);
+  const right = value.padStart(width);
+  const cells = Array.from({ length: width }, (_, index) => digitCell(left[index].trim(), right[index].trim()));
+  if (from.length < width) for (const cell of cells) cell.classList.add("growing");
+  sn.replaceChildren(...cells);
   sn.dataset.rollTo = value;
   setTimeout(() => {
     if (sn.dataset.rollTo !== value) return;
@@ -400,7 +478,9 @@ const quietScans = new Set();
 let onSince = Number.NaN; // the screen's clock at its first frame
 
 function namesForWall(view) {
-  const names = view.names;
+  const frame = view.mode === "lobby" && !view.final ? arrivalFrame(view.names, nowMs()) : null;
+  nextArrival = frame?.nextAt ?? Infinity;
+  const names = frame ? frame.names : view.names;
   const now = performance.now();
   const options = { mode: view.mode, onSince, namesFromMinute: SETTINGS.NAMES_FROM_MINUTE, done: lightUp.lastClass() };
   if (!namesShown && lightsUpOnArrival(names, options)) {
@@ -873,6 +953,7 @@ async function pollLobby() {
 
 function nextLobbyDelay() {
   const now = nowMs();
+  if (portal.lastOk && watchArrivals(portal.data?.lobby, now)) return SETTINGS.ARRIVAL_MS;
   return lobbyPollDelayMs(now, schedule.hasClassAt(hourStartOf(now)), {
     fastMs: SETTINGS.LOBBY_FAST_MS,
     classMs: SETTINGS.LOBBY_CLASS_MS,
@@ -928,7 +1009,7 @@ function renderTick() {
   if (!booted) return;
   const now = nowMs();
   const second = Math.floor(now / SEC);
-  if (stepLightUp()) dirty = true;
+  if (stepLightUp() || now >= nextArrival) dirty = true;
   if (dirty || second !== lastSecond) {
     dirty = false;
     lastSecond = second;
