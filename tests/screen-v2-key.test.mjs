@@ -22,18 +22,24 @@ function freePort() {
   });
 }
 
-async function startPortal(current = null) {
+async function startPortal(current = null, incoming = false) {
   const requests = [];
+  const now = incoming ? new Date().toISOString() : "2026-11-18T20:57:12-03:00";
   const server = http.createServer((req, res) => {
-    requests.push({ url: req.url, authorization: req.headers.authorization });
+    const after = req.headers["x-arrival-after"];
+    requests.push({ url: req.url, authorization: req.headers.authorization, after });
+    if (after && incoming) {
+      res.writeHead(204);
+      return res.end();
+    }
     res.setHeader("content-type", "application/json");
     res.end(
       JSON.stringify({
-        now: "2026-11-18T20:57:12-03:00",
+        now,
         studio: "A",
         current,
         lobby: {
-          starts_at: "2026-11-18T21:00:00-03:00",
+          starts_at: incoming ? new Date(Date.parse(now) + 90000).toISOString() : "2026-11-18T21:00:00-03:00",
           coach: "Joaquín",
           athletes: [
             { id: "a1b2c3", name: "Marta", checked_in_at: "2026-11-18T20:58:03-03:00", first_session: false, session_number: 100, milestone: true },
@@ -186,6 +192,28 @@ test("the right key reads the lobby through the portal and records the heartbeat
   );
 
   assert.ok(!server.output().includes(SCREEN_KEY), "the key never reaches the logs");
+});
+
+test("the bridge shares arrival probes and keeps the roster on a 204", async (t) => {
+  const portal = await startPortal(null, true);
+  const server = await startServer({
+    UPS_PORTAL_API_BASE_URL: portal.url,
+    STUDIO_SCREEN_API_TOKEN: PORTAL_TOKEN,
+    SCREEN_DISPLAY_KEY: SCREEN_KEY,
+  });
+  t.after(async () => {
+    await server.stop();
+    await portal.close();
+  });
+  const read = () => lobby(server, { "x-screen-key": SCREEN_KEY });
+  const first = await read();
+  assert.equal(first.body.lobby.athletes.length, 2);
+  assert.equal(portal.requests[0].after, undefined);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  const replies = await Promise.all([read(), read()]);
+  assert.equal(portal.requests.length, 2);
+  assert.equal(portal.requests[1].after, first.body.now);
+  for (const { body } of replies) assert.deepEqual(body.lobby, first.body.lobby);
 });
 
 test("/screen/tts only speaks the old /screen phrases; the v2 voice is served as static files", async (t) => {

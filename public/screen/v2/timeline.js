@@ -132,6 +132,7 @@ function rosterFrom(slot, classStart, { presentOnly = false } = {}) {
       number: lit ? finalNumber : unlitNumber(finalNumber, first),
       finalNumber,
       scannedAt: Number.isFinite(scannedAt) ? scannedAt : null,
+      ...(athlete.roll_at ? { rollAt: Date.parse(athlete.roll_at) } : {}),
     };
   });
   if (presentOnly) athletes = athletes.filter((a) => a.lit);
@@ -436,6 +437,8 @@ export function demoLobby(classStart, now, count = DEMO_DEFAULT_COUNT) {
       session_number: a.session,
       milestone: Boolean(a.milestone),
       checked_in_at: scannedAt !== null && now >= scannedAt ? new Date(scannedAt).toISOString() : null,
+      ...(scannedAt !== null && now >= scannedAt && now < classStart && now - scannedAt < 5 * SEC
+        ? { roll_at: new Date(scannedAt).toISOString() } : {}),
     };
   });
   return {
@@ -447,6 +450,35 @@ export function demoLobby(classStart, now, count = DEMO_DEFAULT_COUNT) {
 }
 
 // ===== Lobby polling =====
+// Only the incoming class needs sub-second updates. The ordinary agenda
+// refresh and the final spoken countdown keep their old cadence.
+export function watchArrivals(lobby, now) {
+  const left = Date.parse(lobby?.starts_at) - now;
+  return left > 10 * SEC && left <= 185 * SEC && Boolean(lobby?.athletes?.some(a => !a.checked_in_at));
+}
+
+export function arrivalFrame(names, now) {
+  const held = new Set();
+  let nextAt = Infinity;
+  for (const a of names?.athletes ?? []) {
+    if (a.lit && a.rollAt > now && a.rollAt <= now + 2 * SEC) {
+      held.add(a.id);
+      nextAt = Math.min(nextAt, a.rollAt);
+    }
+  }
+  return { names: holdBack(names, held), nextAt };
+}
+
+// A refresh, delayed batch or multiple simultaneous milestones never take over the clock.
+export function featuredArrival(names, scans, now) {
+  if (!names || names.compact || names.classStart - now <= 14 * SEC) return null;
+  const special = names.athletes.filter(a => {
+    return (a.first || a.milestone) && a.lit && a.number && Number.isFinite(a.rollAt) &&
+      now >= a.rollAt && now - a.rollAt < 3000 && scans.some(scan => scan.id === a.id);
+  });
+  return special.length === 1 ? special[0] : null;
+}
+
 // Every fastMs from :50 to :10 (lobby and arrivals); during a class every classMs, so a late
 // arrival shows up quickly; otherwise every slowMs. It always asks again by :50.
 export function lobbyPollDelayMs(now, classInProgress, { fastMs, classMs, slowMs, rate = 1 }) {

@@ -6,6 +6,9 @@ import { CHIME } from "../public/screen/v2/chime.js";
 import { VOICE_LINES } from "../public/screen/v2/voice-lines.js";
 import {
   CUES,
+  arrivalFrame,
+  featuredArrival,
+  watchArrivals,
   chimeClear,
   computeView,
   createClassMemory,
@@ -42,6 +45,43 @@ function scheduleWith(classHours, { lobby = false } = {}) {
 
 const everyHour = { hasClassAt: () => true, lobbyFor: () => null };
 const view = (time, schedule) => computeView(at(time), schedule, OPTIONS);
+
+test("short probes only while an incoming group still has arrivals", () => {
+  const room = { starts_at: new Date(at("18:00")).toISOString(), athletes: [{ checked_in_at: null }] };
+  assert.equal(watchArrivals(null, at("17:58")), false);
+  assert.equal(watchArrivals(room, at("17:56")), false);
+  assert.equal(watchArrivals(room, at("17:57")), true);
+  assert.equal(watchArrivals(room, at("17:59:50")), false);
+  room.athletes[0].checked_in_at = room.starts_at;
+  assert.equal(watchArrivals(room, at("17:58")), false);
+});
+
+test("99 stays unlit until the shared 100 cue, then appears exactly once", () => {
+  const cue = at("17:58:02.500");
+  const athlete = { id: "m", name: "Martina", session_number: 100, milestone: true,
+    roll_at: new Date(cue).toISOString(), checked_in_at: new Date(cue - 1500).toISOString() };
+  const schedule = { hasClassAt: () => true, lobbyFor: () => ({ athletes: [athlete] }) };
+  const roster = view("17:58:02", schedule).names;
+  const before = arrivalFrame(roster, cue - 1);
+  assert.equal(before.nextAt, cue);
+  assert.equal(before.names.athletes[0].number, 99);
+  assert.equal(before.names.lit, 0);
+  const after = arrivalFrame(roster, cue).names;
+  const scans = newScans(before.names, after);
+  assert.equal(featuredArrival(after, scans, cue).number, 100);
+  assert.equal(featuredArrival(after, newScans(after, after), cue), null);
+  assert.equal(featuredArrival(after, newScans(null, after), cue), null);
+  const manual = { ...after, athletes: [{ ...after.athletes[0], rollAt: undefined }] };
+  assert.equal(featuredArrival(manual, scans, cue), null);
+  assert.equal(featuredArrival(after, scans, cue + 4500), null);
+  assert.equal(featuredArrival({ ...after, classStart: cue + 10500 }, scans, cue), null);
+  after.athletes[0].milestone = false;
+  assert.equal(featuredArrival(after, scans, cue), null);
+  after.athletes[0].first = true;
+  assert.equal(featuredArrival(after, scans, cue).id, "m");
+  after.athletes.push({ ...after.athletes[0], id: "b" });
+  assert.equal(featuredArrival(after, [...scans, { id: "b" }], cue), null);
+});
 
 test("minutes 0-44 show only the countdown, «Últimos 10 minutos» from :45, the bar fills to :55", () => {
   const schedule = scheduleWith(["20:00", "21:00"], { lobby: true });

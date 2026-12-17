@@ -33,8 +33,6 @@ body.inv {
 
 body.last { --num: var(--accent); }
 body.has-lobby { --num-size: 16.5cqw; }
-body.final { --num-size: 26cqw; }
-body.final.has-lobby { --num-size: 17.5cqw; }
 /* Minutes 0-4 with names: no title or subtitle, so the countdown can be bigger. */
 body.has-lobby.no-phase.no-sub { --num-size: 19cqw; }
 /* From minute 5 the names are a thin row: the countdown is back to its size without names. */
@@ -145,6 +143,7 @@ body.mode-idle .clock { opacity: 0; }
 
 /* ===== Center ===== */
 .mid {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -177,7 +176,24 @@ body.no-phase .phase { height: 0; opacity: 0; }
 }
 body.no-phase .num { margin-top: 0; }
 
-.num.tick { animation: tick 0.45s var(--ease); }
+#digits { display: block; }
+body.final .num { transform: translateY(var(--shift, 0px)) scale(var(--grow, 1)); }
+body.final .frame :is(.lobby, .top, .logo, .corner, .phase, .sub, .status) { opacity: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  body.final .lobby {
+    animation: leave 780ms ease calc(0ms - var(--elapsed)) both;
+  }
+  body.final :is(.top, .logo, .corner, .phase, .sub, .status) {
+    animation: leave 500ms ease calc(780ms - var(--elapsed)) both;
+  }
+  body.final .num { animation: center-count 2s linear calc(0ms - var(--elapsed)) both; }
+  #digits.tick { animation: tick .45s var(--ease); }
+}
+@keyframes center-count {
+  0%, 28% { transform: translateY(0) scale(1); animation-timing-function: cubic-bezier(.42,0,.14,1); }
+  100% { transform: translateY(var(--shift, 0px)) scale(var(--grow, 1)); }
+}
+@keyframes leave { from { opacity: 1; } to { opacity: 0; } }
 
 @keyframes tick {
   from { transform: scale(1.14); opacity: 0.4; }
@@ -312,22 +328,60 @@ body.has-lobby .lobby.compact { height: 7.4cqw; }
 
 /* The scan adds one: each digit that changes rolls up, the old one out the top, the new one in
    from below. Cells keep the line's own height and baseline, so nothing moves before or after. */
-.athlete .sn .digit {
+.sn .digit {
   display: inline-block;
   vertical-align: top;
   height: 0.85em;
   overflow: hidden;
 }
-.athlete .sn .roll {
+.sn .roll {
   display: block;
   /* Even, no overshoot: it should read as a counter turning, not a snap. */
-  animation: roll 0.6s cubic-bezier(0.45, 0.05, 0.25, 1) both;
+  animation: roll 0.58s cubic-bezier(.4,0,.2,1) both;
 }
-.athlete .sn .roll > span {
+.sn .roll > span {
   display: block;
   height: 0.85em;
 }
-.athlete .sn .blank { visibility: hidden; }
+.sn .blank { visibility: hidden; }
+/* An extra column opens to the right on a left-aligned card, equally on both sides in the centre. */
+.sn .digit.growing { animation: open-place .58s cubic-bezier(.4,0,.2,1) both; }
+#arrivalNumber .digit.growing { --place-offset: -.31em; }
+@keyframes open-place {
+  from { transform: translateX(var(--place-offset, -.62em)); }
+  to { transform: translateX(0); }
+}
+
+/* Keep the countdown visible in the top corner while a milestone is on stage. */
+.featuring .clock { font-size: 3.7cqw; }
+.featuring .mid > :not(.arrival) { visibility: hidden; }
+.arrival:not([hidden]) {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.2cqw;
+  font-size: 1.8cqw;
+  font-weight: 600;
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: .34em;
+}
+#arrivalName { max-width: 96%; overflow-wrap: anywhere; }
+#arrivalNumber {
+  font: 700 16.5cqw/.85 "UP.S Numeral", ui-monospace, monospace;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+#arrivalLabel { color: var(--dim); font-size: 1.45cqw; }
+.featuring .athlete.receiving .sn {
+  color: transparent;
+  -webkit-text-stroke: max(1px,.105cqw) var(--accent);
+  opacity: .33;
+}
 
 @keyframes roll {
   from { transform: none; }
@@ -512,5 +566,6 @@ body.no-bar .progress { opacity: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .num.tick, body.go .mid, .athlete.enter, .athlete.ignite .sn, .gate { animation: none; }
+  body.go .mid, .athlete.enter, .athlete.ignite .sn, .gate { animation: none; }
+  body.final :is(.lobby, .logo, .phase, .sub) { transition: none; }
 }
