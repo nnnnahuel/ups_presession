@@ -31,6 +31,9 @@ body.inv {
   --glow: rgba(0, 0, 0, 0.2);
 }
 
+/* Match the phone at :55. Leave the lobby and the instant :00 cut alone. */
+body.mode-done { --theme: 800ms; }
+
 body.last { --num: var(--accent); }
 body.has-lobby { --num-size: 16.5cqw; }
 /* Minutes 0-4 with names: no title or subtitle, so the countdown can be bigger. */
