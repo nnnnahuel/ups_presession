@@ -1,7 +1,8 @@
 // In-platform verification against PostgreSQL TEMP tables only. No music calls.
 import assert from 'node:assert/strict';
 import { Pool } from 'pg';
-import { acceptFairRequest, postgresQueueStore } from '../playlist/fair-queue.mjs';
+import { acceptFairRequest, advanceFairQueue, postgresQueueStore } from '../playlist/fair-queue.mjs';
+import { readQueueAlerts } from '../playlist/queue-alerts.mjs';
 
 const url = new URL(process.env.DATABASE_URL);
 assert.ok(url.hostname.endsWith('.railway.internal'), 'Run through Railway SSH on the private database connection.');
@@ -42,10 +43,42 @@ try {
   await store.sending(bruno.id);
   await store.failedSend(bruno.id, new Error('ambiguous timeout'));
   assert.equal((await store.outstanding()).status, 'sending');
+  // Reproduce a lost POST acknowledgement with a fresh store on each tick.
+  const alerts = [];
+  const sends = [];
+  const tick = () => advanceFairQueue({
+    store: postgresQueueStore(db, 'studio-a'), deviceId: 'speaker',
+    logger: { warn: (event, data) => alerts.push({event, ...data}) },
+    spotify: {
+      getPlaybackState: async () => ({ is_playing: true, device: { id: 'speaker' },
+        item: { uri: 'spotify:track:other', duration_ms: 200000 }, progress_ms: 5000 }),
+      getQueue: async () => ({ queue: [] }),
+      addToQueue: async uri => sends.push(uri),
+    },
+  });
+  assert.equal(await store.expireUnconfirmed(bruno.id), false);
+  await db.query("UPDATE athlete_music_requests SET dispatched_at = NOW() - interval '4 minutes' WHERE id = $1", [bruno.id]);
+  assert.equal((await tick()).action, 'confirming_delivery_timeout');
+  assert.equal(await postgresQueueStore(db, 'studio-b').expireUnconfirmed(bruno.id), false);
+  assert.equal((await tick()).action, 'dispatched');
+  assert.deepEqual(sends, [track(2).uri]);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].event, '[fair-music-alert]');
+  assert.equal(alerts[0].request_id, bruno.id);
+  const closed = (await db.query("SELECT * FROM athlete_music_requests WHERE id = $1", [bruno.id])).rows[0];
+  assert.equal(closed.status, 'expired');
+  assert.equal(closed.error, 'spotify_delivery_unconfirmed: ambiguous timeout');
+  const notices = await readQueueAlerts(db);
+  assert.deepEqual(notices.map(n => n.key), ['unconfirmed-' + bruno.id]);
+  assert.equal(notices[0].studio, 'studio-a');
+  assert.equal(await store.expireUnconfirmed(bruno.id), false);
+  assert.equal((await postgresQueueStore(db, 'studio-b').next()).id, studioB.id);
+  await store.played((await store.outstanding()).id);
+  await acceptFairRequest(db, { athleteId: uuid(2), requestId: uuid(15), studio: 'studio-a', track: track(5) });
   await db.query(`UPDATE athlete_music_requests SET expires_at = NOW() - interval '1 second' WHERE status = 'waiting'`);
   assert.equal(await store.next(), null);
   await assert.rejects(acceptFairRequest(db, { athleteId: uuid(99), requestId: uuid(11), studio: 'studio-a', track: track(1) }), /conflict/);
-  console.log(JSON.stringify({ ok: true, checks: 15, scope: 'temporary tables only; no Spotify calls; no persisted requests' }));
+  console.log(JSON.stringify({ ok: true, checks: 28, scope: 'temporary tables only; no Spotify calls; no persisted requests' }));
 } finally {
   await db.query('ROLLBACK');
   db.release();

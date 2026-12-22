@@ -1,20 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advanceFairQueue, chooseNextRequest, dispatchWindowOpen, runFairQueueTick, validateFairRequest, wasDefinitelyRejected } from '../playlist/fair-queue.mjs';
+import { advanceFairQueue, chooseNextRequest, DELIVERY_TIMEOUT_MS, dispatchWindowOpen, runFairQueueTick, validateFairRequest, wasDefinitelyRejected } from '../playlist/fair-queue.mjs';
 
 const song = (id, athlete) => ({ id, athlete_id: athlete, uri: `spotify:track:t${id}`, created_at: new Date(id * 1000), status: 'waiting', absent_observations: 0 });
 function fixture(requests) {
   let sequence = 0;
   const lastServed = new Map();
-  const state = { playback: { is_playing: true, device: { id: 'speaker' }, item: { uri: 'spotify:track:base', duration_ms: 180000 }, progress_ms: 170000 }, queue: [], sent: [] };
+  const state = { playback: { is_playing: true, device: { id: 'speaker' }, item: { uri: 'spotify:track:base', duration_ms: 180000 }, progress_ms: 170000 }, queue: [], sent: [], alerts: [], now: 10000 };
   const store = {
     outstanding: async () => requests.find(r => ['sending', 'sent'].includes(r.status)),
     next: async () => chooseNextRequest(requests.filter(r => r.status === 'waiting'), lastServed),
-    sending: async id => { const r = requests.find(r => r.id === id); r.status = 'sending'; lastServed.set(r.athlete_id, ++sequence); },
+    sending: async id => { const r = requests.find(r => r.id === id); r.status = 'sending'; r.dispatched_at = new Date(state.now); lastServed.set(r.athlete_id, ++sequence); },
     sent: async id => { requests.find(r => r.id === id).status = 'sent'; },
     played: async id => { requests.find(r => r.id === id).status = 'played'; },
     observed: async id => { const r = requests.find(r => r.id === id); r.observed_in_queue = true; r.absent_observations = 0; r.status = 'sent'; },
     absent: async id => { requests.find(r => r.id === id).absent_observations++; },
+    expireUnconfirmed: async id => { requests.find(r => r.id === id).status = 'expired'; return true; },
     failedSend: async (id, error) => { requests.find(r => r.id === id).error = error.message; },
   };
   const spotify = {
@@ -22,7 +23,8 @@ function fixture(requests) {
     getQueue: async () => ({ queue: state.queue }),
     addToQueue: async uri => { state.sent.push(uri); state.queue.push({ uri }); },
   };
-  return { state, spotify, store, tick: () => advanceFairQueue({ store, spotify, deviceId: 'speaker' }) };
+  const logger = { warn: (...args) => state.alerts.push(args) };
+  return { state, spotify, store, tick: () => advanceFairQueue({ store, spotify, deviceId: 'speaker', now: () => state.now, logger }) };
 }
 
 test('a bulk submission cannot occupy another athlete’s turn, preserving their own FIFO', async () => {
@@ -131,12 +133,88 @@ test('recovers an ambiguous send by observation without sending twice', async ()
   assert.equal(f.state.sent.length, 1);
 });
 
-test('an accepted song outside Spotify’s visible queue never triggers a second dispatch', async () => {
+test('an accepted song outside Spotify’s visible queue holds the turn during the grace period', async () => {
   const f = fixture([song(1, 'Ana'), song(2, 'Bruno')]);
   await f.tick();
   f.state.queue = [];
   for (let i = 0; i < 5; i++) assert.equal((await f.tick()).action, 'awaiting_delivery_observation');
   assert.equal(f.state.sent.length, 1);
+});
+
+for (const status of ['sent', 'sending']) {
+  test(`a missing ${status} request expires once after two healthy polls past the deadline`, async () => {
+    const first = { ...song(1, 'Ana'), studio: 'studio-a' };
+    const f = fixture([first, song(2, 'Bruno')]);
+    await f.tick();
+    first.status = status;
+    f.state.queue = [];
+    f.state.now += DELIVERY_TIMEOUT_MS - 1;
+    assert.equal((await f.tick()).action, 'awaiting_delivery_observation');
+    f.state.now++;
+    assert.equal((await f.tick()).action, 'confirming_delivery_timeout');
+    assert.equal(f.state.alerts.length, 0);
+    f.state.now += 5000;
+    assert.deepEqual(await f.tick(), { action: 'dispatched', request_id: 2 });
+    assert.equal(first.status, 'expired');
+    await f.tick();
+    assert.deepEqual(f.state.sent, [first.uri, 'spotify:track:t2']);
+    assert.deepEqual(f.state.alerts, [['[fair-music-alert]', {
+      studio: 'studio-a', request_id: 1, reason: 'delivery_unconfirmed', elapsed_seconds: 185,
+    }]]);
+  });
+}
+
+test('late visibility or relinked playback takes precedence over timeout, even after restart', async () => {
+  const first = { ...song(1, 'Ana'), status: 'sending', dispatched_at: new Date(1000), absent_observations: 1 };
+  const f = fixture([first, song(2, 'Bruno')]);
+  f.state.now += DELIVERY_TIMEOUT_MS * 3;
+  const relinked = { uri: 'spotify:track:alternate', linked_from: { uri: first.uri } };
+  f.state.queue = [relinked];
+  assert.equal((await f.tick()).action, 'waiting_for_playback');
+  assert.equal(first.absent_observations, 0);
+  f.state.now += DELIVERY_TIMEOUT_MS;
+  assert.equal((await f.tick()).action, 'waiting_for_playback');
+  f.state.queue = [];
+  Object.assign(f.state.playback.item, relinked);
+  assert.equal((await f.tick()).request_id, 2);
+  assert.equal(first.status, 'played');
+  assert.equal(f.state.alerts.length, 0);
+});
+
+test('a pause, another speaker, an invalid snapshot or an API error cannot expire a request', async () => {
+  const first = song(1, 'Ana');
+  const f = fixture([first, song(2, 'Bruno')]);
+  await f.tick();
+  f.state.queue = [];
+  f.state.now += DELIVERY_TIMEOUT_MS * 2;
+  f.state.playback.is_playing = false;
+  await f.tick();
+  f.state.playback.is_playing = true;
+  f.state.playback.device.id = 'other';
+  await f.tick();
+  f.state.playback.device.id = 'speaker';
+  for (const data of [null, {}, {queue: [null]}, {queue: [{}]}]) {
+    f.spotify.getQueue = async () => data;
+    assert.equal((await f.tick()).action, 'awaiting_queue_snapshot');
+  }
+  f.spotify.getQueue = async () => { throw new Error('Spotify 503'); };
+  await assert.rejects(f.tick(), /503/);
+  assert.equal(first.absent_observations, 0);
+  assert.equal(first.status, 'sent');
+  assert.equal(f.state.alerts.length, 0);
+  assert.deepEqual(f.state.sent, [first.uri]);
+});
+
+test('a lost database race cannot alert or release the next turn', async () => {
+  const f = fixture([song(1, 'Ana'), song(2, 'Bruno')]);
+  await f.tick();
+  f.state.queue = [];
+  f.state.now += DELIVERY_TIMEOUT_MS;
+  await f.tick();
+  f.store.expireUnconfirmed = async () => false;
+  assert.equal((await f.tick()).action, 'delivery_state_changed');
+  assert.equal(f.state.sent.length, 1);
+  assert.equal(f.state.alerts.length, 0);
 });
 
 test('a skipped request releases the next turn only after two absence observations', async () => {

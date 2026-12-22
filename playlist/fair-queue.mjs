@@ -1,5 +1,6 @@
 // Keep requests here until their turn; Spotify's native queue cannot be reordered.
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+export const DELIVERY_TIMEOUT_MS = 3 * 60 * 1000;
 
 export function validateFairRequest({ athleteId, requestId }) {
   if (!UUID.test(athleteId || "") || !UUID.test(requestId || "")) {
@@ -79,17 +80,21 @@ export function wasDefinitelyRejected(error) {
 
 // Store is injected so scheduling, crash recovery and Spotify failures can be
 // tested without playing music. Caller holds a per-studio database session lock.
-export async function advanceFairQueue({ store, spotify, deviceId }) {
+export async function advanceFairQueue({ store, spotify, deviceId, now = Date.now, logger = console }) {
   const outstanding = await store.outstanding();
   const playback = await spotify.getPlaybackState();
   if (deviceId && playback?.device?.id !== deviceId) return { action: 'wrong_device' };
   if (outstanding) {
     const queue = await spotify.getQueue();
-    if (playback?.item?.uri === outstanding.uri || queue.currently_playing?.uri === outstanding.uri) {
+    const matches = track => track?.uri === outstanding.uri || track?.linked_from?.uri === outstanding.uri;
+    if (matches(playback?.item) || matches(queue?.currently_playing)) {
       await store.played(outstanding.id);
-    } else if (queue.queue?.some((track) => track.uri === outstanding.uri)) {
+    } else if (Array.isArray(queue?.queue) && queue.queue.some(matches)) {
       await store.observed(outstanding.id);
       return { action: 'waiting_for_playback' };
+    } else if (!Array.isArray(queue?.queue) || queue.queue.some(track => !track?.uri)) {
+      // Missing or malformed data is not evidence that Spotify dropped a song.
+      return { action: 'awaiting_queue_snapshot' };
     } else if (outstanding.observed_in_queue) {
       // Two observations avoid treating a transient Spotify response as a skip.
       if (outstanding.absent_observations < 1) {
@@ -98,9 +103,22 @@ export async function advanceFairQueue({ store, spotify, deviceId }) {
       }
       await store.played(outstanding.id);
     } else {
-      // It can be beyond Spotify's visible queue, or a POST may have timed out.
-      // Never resend an ambiguous POST or flood Spotify after a process restart.
-      return { action: 'awaiting_delivery_observation', request_id: outstanding.id };
+      // An accepted or ambiguous POST may never become visible. Only give up
+      // after two valid polls past the deadline, never retry the same POST.
+      const ageMs = now() - new Date(outstanding.dispatched_at).getTime();
+      if (!outstanding.dispatched_at || !Number.isFinite(ageMs) || ageMs < DELIVERY_TIMEOUT_MS
+          || !dispatchWindowOpen(playback, deviceId)) {
+        return { action: 'awaiting_delivery_observation', request_id: outstanding.id };
+      }
+      if (outstanding.absent_observations < 1) {
+        await store.absent(outstanding.id);
+        return { action: 'confirming_delivery_timeout', request_id: outstanding.id };
+      }
+      if (!await store.expireUnconfirmed(outstanding.id)) return { action: 'delivery_state_changed' };
+      logger.warn('[fair-music-alert]', {
+        studio: outstanding.studio, request_id: outstanding.id, reason: 'delivery_unconfirmed',
+        elapsed_seconds: Math.floor(ageMs / 1000),
+      });
     }
   }
   // Keep exactly one request ready. Waiting for the last seconds can miss a
@@ -109,7 +127,7 @@ export async function advanceFairQueue({ store, spotify, deviceId }) {
   const next = await store.next();
   if (!next) return { action: 'empty' };
   // Do not mistake the existing playback of the same URI for our new request.
-  if (next.uri === playback.item.uri) return { action: 'waiting_for_track_change' };
+  if (next.uri === playback.item.uri || next.uri === playback.item.linked_from?.uri) return { action: 'waiting_for_track_change' };
   // Persist BEFORE calling Spotify. A crash or lost acknowledgement cannot retry
   // the same external side effect blindly.
   await store.sending(next.id);
@@ -145,6 +163,15 @@ export function postgresQueueStore(db, studio) {
     observed: id => db.query(`UPDATE athlete_music_requests SET status = 'sent', observed_in_queue = TRUE,
       absent_observations = 0, error = '' WHERE id = $1`, [id]),
     absent: id => db.query(`UPDATE athlete_music_requests SET absent_observations = absent_observations + 1 WHERE id = $1`, [id]),
+    async expireUnconfirmed(id) {
+      const result = await db.query(`UPDATE athlete_music_requests
+        SET status = 'expired', expires_at = NOW(),
+            error = 'spotify_delivery_unconfirmed' || CASE WHEN error = '' THEN '' ELSE ': ' || error END
+        WHERE id = $1 AND studio = $2 AND status IN ('sending', 'sent')
+          AND NOT observed_in_queue AND absent_observations >= 1
+          AND dispatched_at <= NOW() - $3 * interval '1 millisecond'`, [id, studio, DELIVERY_TIMEOUT_MS]);
+      return result.rowCount === 1;
+    },
     sending: id => db.query(`UPDATE athlete_music_requests SET status = 'sending', dispatched_at = NOW() WHERE id = $1`, [id]),
     sent: id => db.query(`UPDATE athlete_music_requests SET status = 'sent' WHERE id = $1`, [id]),
     failedSend: (id, error) => wasDefinitelyRejected(error)
@@ -170,7 +197,7 @@ export async function runFairQueueTick({ pool, withStudioSpotify, logger = conso
       locked = result.rows[0].locked;
       if (!locked) return;
       await withStudioSpotify(studio, async (spotify, config) => {
-        const result = await advanceFairQueue({ store: postgresQueueStore(db, studio), spotify, deviceId: config.deviceId });
+        const result = await advanceFairQueue({ store: postgresQueueStore(db, studio), spotify, deviceId: config.deviceId, logger });
         if (result.action === 'dispatched') logger.log('[fair-music]', studio, result);
       });
     } catch (error) {
